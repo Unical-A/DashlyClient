@@ -10,6 +10,21 @@
  *   - MINOR: backward-compatible features (new setters, optional query params)
  *   - PATCH: bug fixes only
  *
+ * v2.4.1 (2026-12): Realtime actually joins — commands become instant.
+ *   - FIXED (the big one): the WebSocket connected, but the channel join was
+ *     refused by Supabase Realtime with "unmatched topic", so the board sat
+ *     connected-but-unsubscribed and every command arrived over the 10 s HTTP
+ *     poll instead (measured: 7-8 s from tap to relay). The wire topic must carry
+ *     the `realtime:` prefix that supabase-js adds internally:
+ *     `realtime:project:<id>` (was `project:<id>`). Every released version had
+ *     this bug — no firmware ever received a broadcast.
+ *   - FIXED: a WebSockets library vendored next to the sketch (quote include) is
+ *     detected too, not only one installed via Library Manager. A missing library
+ *     still degrades to poll-only, but is now logged with DASHLY_DEBUG instead of
+ *     failing silently.
+ *   - ADDED (DASHLY_DEBUG): the raw inbound WS frames, the join status, and
+ *     whether each command arrived `via WS` (instant) or `via POLL` (safety net).
+ *
  * v2.4.0 (2026-10): OTA firmware updates (ESP32).
  *   - The device checks `<base>/api/ota/check` once per boot and whenever the
  *     dashboard sends the reserved `$ota` command, and installs the image the
@@ -70,7 +85,7 @@
  *   when Realtime WebSocket broadcast is missed. Device virtualWrite uses queue=0
  *   so telemetry/status does not echo back through the command queue.
  */
-#define DASHLY_CLIENT_VERSION "2.4.0"
+#define DASHLY_CLIENT_VERSION "2.4.1"
 
 // Offline ring-buffer capacity (readings held across an outage). Oldest are
 // evicted first when full. Override before including this header, e.g.
@@ -111,8 +126,10 @@ static_assert(DASHLY_OFFLINE_BUFFER_CAPACITY >= 1 && DASHLY_OFFLINE_BUFFER_CAPAC
 
 #ifdef DASHLY_DEBUG
 #define DASHLY_LOG(msg) Serial.println(F(msg))
+#define DASHLY_LOGF(...) Serial.printf(__VA_ARGS__)
 #else
 #define DASHLY_LOG(msg) ((void)0)
+#define DASHLY_LOGF(...) ((void)0)
 #endif
 
 #if defined(ESP8266)
@@ -148,8 +165,14 @@ typedef WiFiClientSecure DashlySecureClient;
 #define DASHLY_HAS_OTA 0
 #endif
 
+// The WebSockets library may be installed (angle-bracket search) OR vendored next
+// to the sketch (quote search). Missing it silently degrades a board to HTTP-only:
+// no realtime, no instant commands — which is easy to misread as "offline forever".
 #if __has_include(<WebSocketsClient.h>)
 #include <WebSocketsClient.h>
+#define DASHLY_HAS_REALTIME 1
+#elif __has_include("WebSocketsClient.h")
+#include "WebSocketsClient.h"
 #define DASHLY_HAS_REALTIME 1
 #else
 #define DASHLY_HAS_REALTIME 0
@@ -264,6 +287,9 @@ public:
     return false;
 #else
     if (_started) return true;
+#if !DASHLY_HAS_REALTIME
+    DASHLY_LOG(">>> Dashly: WebSockets library missing — realtime disabled, command poll only");
+#endif
     _presenceKey = String(presenceKey ? presenceKey : "device");
 #if DASHLY_USE_TASKS
     if (!_qLock) _qLock = xSemaphoreCreateMutex();
@@ -527,6 +553,7 @@ private:
       s.at = now;
       s.used = true;
       _in.push(pin.c_str(), value.c_str(), false);
+      DASHLY_LOGF(">>> cmd via WS: %s=%s\n", pin.c_str(), value.c_str());
     }
     DASHLY_GIVE(_qLock);
   }
@@ -557,6 +584,7 @@ private:
     DASHLY_TAKE(_qLock);
     _in.push(pin.c_str(), value.c_str(), false);
     DASHLY_GIVE(_qLock);
+    DASHLY_LOGF(">>> cmd via POLL: %s=%s\n", pin.c_str(), value.c_str());
   }
 
   // ---------- offline buffer (v2.2.0) ----------
@@ -710,17 +738,29 @@ private:
     }
     if (type != WStype_TEXT) return;
 
+    // What the server actually says. Without this a rejected join looks exactly
+    // like "connected but never subscribed" (which is what it was).
+    DASHLY_LOGF(">>> WS raw: %.220s\n", payload ? (const char*)payload : "");
+
     JsonDocument doc;
     if (deserializeJson(doc, (char*)payload) != DeserializationError::Ok) return;
     String event = doc["event"] | "";
 
     if (event == "phx_reply") {
       String topic = doc["topic"] | "";
-      if (topic != _topic) return;  // ignore heartbeat replies
+      if (topic != _topic) {
+        // Not our channel (heartbeat replies live here too): ignore, but say so.
+        DASHLY_LOGF(">>> WS reply for other topic: %s (ours: %s)\n", topic.c_str(), _topic.c_str());
+        return;
+      }
       String status = doc["payload"]["status"] | "";
       if (status.length() == 0) status = doc["payload"]["response"]["status"] | "";
+      if (status != "ok" && !_wsJoined) {
+        DASHLY_LOGF(">>> WS join NOT ok: status='%s'\n", status.c_str());
+      }
       if (status == "ok" && !_wsJoined) {
         _wsJoined = true;
+        DASHLY_LOGF(">>> WS joined %s\n", topic.c_str());
         trackPresence();
         _needPresence = true;  // HTTP task sends presence
         _pollNow = true;       // HTTP task re-syncs the command queue after (re)connect
@@ -860,7 +900,13 @@ private:
     _projectId = projectId;
     _sbUrl = sbUrl;
     _sbAnon = sbAnon;
-    _topic = "project:" + _projectId;
+    // supabase-js prefixes EVERY channel with `realtime:` on the wire
+    // (@supabase/realtime-js → `realtime:${topic}`). Joining the bare
+    // `project:<id>` is refused by the server with "unmatched topic" — the socket
+    // stays connected but never subscribes, so commands silently fell back to the
+    // 10 s HTTP poll (measured: 7-8 s relay lag). The DB's realtime.send() topic
+    // stays `project:<id>`; only the WIRE topic carries the prefix.
+    _topic = "realtime:project:" + _projectId;
 
     String host = _sbUrl;
     host.replace("https://", "");
