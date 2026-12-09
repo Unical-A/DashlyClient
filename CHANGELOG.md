@@ -1,0 +1,78 @@
+# DashlyClient changelog
+
+## 2.4.1 — 2026-12-09
+
+### Fixed
+- **Realtime now actually joins, so commands are instant.** The WebSocket
+  connected, but the channel join was refused by Supabase Realtime with
+  `unmatched topic`: the wire topic must carry the `realtime:` prefix that
+  supabase-js adds internally (`realtime:project:<id>`, was `project:<id>`).
+  Every released version had this bug — no firmware ever received a broadcast, so
+  commands silently fell back to the 10 s HTTP poll (measured 7-8 s from tap to
+  relay). After this fix a tap reaches the relay in tens of milliseconds.
+- **A WebSockets library vendored next to the sketch is detected.** The header
+  only looked for an installed `WebSocketsClient.h`; a copy sitting beside the
+  sketch was ignored, and a missing library degraded the board to poll-only
+  *silently*. Both locations are checked now, and a missing library logs a warning
+  under `DASHLY_DEBUG`.
+
+### Added
+- **Debug visibility (`#define DASHLY_DEBUG`):** raw inbound WS frames, the join
+  reply status, and whether each command arrived `via WS` (instant) or `via POLL`
+  (the safety net).
+
+### Notes
+- No API change: sketches compile unchanged.
+- ESP32-C3: the WebSocket and HTTP TLS sessions leave ~50 KB free. If a sketch is
+  tight: `#define DASHLY_WS_TASK_STACK 20480`,
+  `#define DASHLY_HTTP_TASK_STACK 24576`, `setOfflineBufferEnabled(false)`.
+
+
+## 2.2.0 — 2026-07-23
+
+### Added
+- **Offline telemetry buffer** (default ON): failed `virtualWrite()` calls are
+  held in a RAM ring buffer (32 readings on ESP32, 16 on ESP8266; override with
+  `#define DASHLY_OFFLINE_BUFFER_CAPACITY N` before the include) and replayed
+  by `run()` after reconnect, paced one reading per 400 ms.
+- **Backdated history**: each replayed reading is sent with `&age_ms=<millis
+  delta>`, so the gateway stores it at measurement time, not upload time — no
+  RTC or NTP required on the device. Replayed readings are chart-history only:
+  they never overwrite the current pin value and never trigger automations.
+- `setOfflineBufferEnabled(bool)`, `offlineBufferedCount()`,
+  `clearOfflineBuffer()`, `setOfflineReplayIntervalMs(unsigned long)`.
+
+### Notes
+- Buffer is RAM-only: readings do not survive reboot or deep sleep.
+- When the buffer is full the OLDEST reading is evicted.
+- Readings older than 30 days are dropped (matches the gateway limit).
+- Requires gateway ≥ 2026-07 for `age_ms`; older gateways treat a replayed
+  point as a live write of the same value (harmless, but timestamps will be
+  upload-time).
+
+## 2.1.0 — 2026-05-16
+
+### Added
+- **Command-queue polling**: `pollDeviceCommands()` in `run()` fetches pending dashboard commands when realtime broadcast is missed.
+- `setCommandPollEnabled(bool)` — default `true`.
+- `setCommandPollIntervalMs(unsigned long)` — default `1200` ms (min 500).
+- `libraryVersion()` / `DASHLY_CLIENT_VERSION` for support and debugging.
+- **Dedupe**: same pin+value within 400 ms is delivered once (WS + poll overlap).
+- **Broadcast parse fallback**: accepts nested or flat `pin_update` payloads.
+
+### Changed
+- `virtualWrite()` URL-encodes pin/value (fixes `#` in RGB hex) and appends `&queue=0` so telemetry is not re-queued.
+- Requires gateway with `GET /api/device/commands?pending=1` and `/api/update?queue=0`.
+
+### Migration from pre-2.1.0
+1. Replace `DashlyClient.h` in your project.
+2. Rebuild and flash firmware.
+3. Deploy backend (`server.ts` / Pages Functions) so `queue=0` and `pending=1` are supported.
+4. No sketch API breaks — existing `onWrite`, `beginRealtimeAuto`, `run()` unchanged.
+
+### Rollback
+- Restore previous `DashlyClient.h` and redeploy, or call `dashly.setCommandPollEnabled(false)` without redeploying the server.
+
+## Earlier versions
+
+Pre-2.1.0 releases were distributed as a single header without semver; treat any copy without `DASHLY_CLIENT_VERSION` as legacy.

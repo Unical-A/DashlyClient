@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Dashly IoT
 #include <WiFi.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
@@ -92,14 +94,25 @@ void restoreStateFromPinsIfEnabled() {
   }
 }
 
+float readTemperatureC() {
+  sensors.requestTemperatures();
+  delay(750); // DS18B20 max conversion time at 12-bit resolution.
+  const float t = sensors.getTempCByIndex(0);
+  if (t == DEVICE_DISCONNECTED_C || !isfinite(t)) return NAN;
+  return t;
+}
+
 void publishTemperatureIfDue() {
   unsigned long now = millis();
   if (now - lastTempPublishMs < tempPublishIntervalMs) return;
   lastTempPublishMs = now;
 
-  sensors.requestTemperatures();
-  float tempC = sensors.getTempCByIndex(0);
-  if (tempC == DEVICE_DISCONNECTED_C) {
+  float tempC = readTemperatureC();
+  if (!isfinite(tempC)) {
+    // One quick retry helps after bus wakeup/noise without delaying loop too much.
+    tempC = readTemperatureC();
+  }
+  if (!isfinite(tempC)) {
     Serial.println("DS18B20 read failed");
     return;
   }
