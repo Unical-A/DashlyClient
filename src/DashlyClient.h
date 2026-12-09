@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Dashly IoT
+// Copyright 2026 DashlyIoT
 #pragma once
 
 /**
- * DashlyClient — official ESP8266 / ESP32 transport for Dashly IoT.
+ * DashlyClient — official ESP8266 / ESP32 transport for DashlyIoT.
  *
  * Versioning (semver):
  *   - MAJOR: breaking API or default transport behavior changes

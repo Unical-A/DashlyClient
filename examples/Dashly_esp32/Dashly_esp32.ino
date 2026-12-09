@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Dashly IoT
+// Copyright 2026 DashlyIoT
 #include <WiFi.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>

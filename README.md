@@ -1,12 +1,12 @@
 # Dashly Arduino library
 
-Official ESP32 / ESP8266 transport for the [Dashly IoT](https://dashlyiot.com) dashboard:
+Official ESP32 / ESP8266 transport for the [DashlyIoT](https://dashlyiot.com) dashboard:
 virtual pins, real-time WebSocket sync with a command-queue polling fallback, and
 bidirectional device control. **Your devices are yours** — the library is open source
 and the base URL is configurable, so the same firmware runs against hosted
 `dashlyiot.com` or a self-hosted Dashly deployment.
 
-**Author:** Arsen Vardanyan (Dashly IoT)
+**Author:** Arsen Vardanyan (DashlyIoT)
 **License:** Apache-2.0 — see [`LICENSE`](./LICENSE). This is the open edge of an open-core
 product: the device library is Apache-2.0, the hosted cloud is proprietary.
 
