@@ -11,6 +11,24 @@
  *   - PATCH: bug fixes only
  *
  * v2.4.1 (2026-12): Realtime actually joins — commands become instant.
+ *   - FIXED: the board held TWO TLS sessions at once (the HTTP task's keep-alive
+ *     and the WebSocket's own). On an ESP32-C3 that is what made the socket flap:
+ *     every reconnect needed a fresh handshake on top of both, and a flapping
+ *     socket fell back to the command poll. While the socket is joined the idle
+ *     HTTPS session is now released (~30 KB back); telemetry pays one handshake
+ *     per send instead. `setHttpKeepAliveWhenRealtime(false)` restores the old
+ *     behaviour.
+ *   - FIXED: the command-queue safety net polled every 10 s whenever realtime was
+ *     merely *enabled*, so a socket that flapped made the relay switch 10-15 s
+ *     after the tap and taps pressed in between trickled out one poll at a time.
+ *     The relaxed cadence now requires an ACTUALLY JOINED socket; until then the
+ *     poll runs at ~1.2 s, which is a floor and never the happy path.
+ *   - ADDED: `setOtaEnabled(false)` — no boot-time OTA check and `$ota` ignored
+ *     (still acknowledged). For boards whose spare heap cannot afford the extra
+ *     TLS session the OTA probe opens at boot.
+ *   - ADDED: `freeHeap()` and the free heap in the WS connect/join/disconnect
+ *     logs, so a memory-starved socket is visible instead of mysterious.
+ *   - The `realtime:` wire-topic fix this release is named for stays first:
  *   - FIXED (the big one): the WebSocket connected, but the channel join was
  *     refused by Supabase Realtime with "unmatched topic", so the board sat
  *     connected-but-unsubscribed and every command arrived over the 10 s HTTP
@@ -248,6 +266,37 @@ public:
   void setCommandPollIntervalMs(unsigned long intervalMs) { _commandPollIntervalMs = intervalMs < 500 ? 500 : intervalMs; }
   /** Enable/disable HTTP command-queue polling (default on). Disable only if you rely solely on WS. */
   void setCommandPollEnabled(bool enabled) { _commandPollEnabled = enabled; }
+  /**
+   * Enable/disable firmware updates (default ON). Off = no boot-time OTA check, and
+   * a `$ota` command is acknowledged but ignored.
+   *
+   * Turn it off on a board whose spare heap cannot afford the extra TLS session the
+   * OTA check opens at boot (a small ESP32-C3 already running the realtime socket
+   * and the HTTP task). The board behaves exactly as before — it just cannot be
+   * updated over the air until it is flashed by cable again.
+   */
+  void setOtaEnabled(bool enabled) { _otaEnabled = enabled; }
+  /**
+   * Release the idle HTTPS connection while the realtime socket is joined
+   * (default ON, ESP32).
+   *
+   * The board otherwise holds TWO TLS sessions: the long-lived one behind the HTTP
+   * task's keep-alive and the WebSocket's own. On a small-heap chip that is what
+   * makes the socket flap — every reconnect needs a fresh handshake on top of both
+   * — and a flapping socket is a 10 s command delay. Releasing the HTTP session
+   * frees ~30 KB for the socket; the cost is one handshake per telemetry send
+   * (a few hundred ms, every 10-30 s), never on the command path.
+   */
+  void setHttpKeepAliveWhenRealtime(bool enabled) { _httpKeepAliveWithWs = enabled; }
+  bool otaEnabled() const { return _otaEnabled; }
+  /** Free heap in bytes (ESP32/ESP8266); 0 on platforms without a heap API. */
+  uint32_t freeHeap() const {
+#if defined(ESP32) || defined(ESP8266)
+    return static_cast<uint32_t>(ESP.getFreeHeap());
+#else
+    return 0;
+#endif
+  }
   void setQueueFallbackPin(const char* pin) { if (pin && *pin) _fallbackPin = String(pin); }
 
   // ── Offline buffer controls (v2.2.0 semantics, kept in 2.3.0) ────────────
@@ -439,6 +488,11 @@ private:
   volatile bool _otaRequested = false;
   /** The once-per-boot check has run (success or not); avoids a request loop. */
   bool _otaBootChecked = false;
+  /** Firmware updates allowed (setOtaEnabled); off on boards without spare heap. */
+  bool _otaEnabled = true;
+  /** Keep the HTTP TLS session alive while the WS is joined (see
+   *  setHttpKeepAliveWhenRealtime). Default true = release it. */
+  bool _httpKeepAliveWithWs = true;
 
   String _projectId, _sbUrl, _sbAnon, _topic, _presenceKey = "device";
   String _wsHost, _wsPath;
@@ -535,7 +589,9 @@ private:
     if (pin.length() == 0) return;
     // Reserved firmware-update command: never delivered to the sketch.
     if (pin == OTA_COMMAND_PIN) {
-      _otaRequested = true;
+      // A build with OTA switched off (setOtaEnabled(false)) still ignores the pin
+      // itself — it just never schedules an update for it.
+      if (_otaEnabled) _otaRequested = true;
       return;
     }
     unsigned long now = millis();
@@ -718,7 +774,7 @@ private:
 #if DASHLY_HAS_REALTIME
     (void)length;
     if (type == WStype_CONNECTED) {
-      DASHLY_LOG(">>> WS connected");
+      DASHLY_LOGF(">>> WS connected (heap=%lu)\n", (unsigned long)freeHeap());
       _wsConnected = true;
       _wsJoined = false;
       _wsReconnectMs = WS_RECONNECT_MIN_MS;          // healthy again: reset the backoff
@@ -727,7 +783,7 @@ private:
       return;
     }
     if (type == WStype_DISCONNECTED || type == WStype_ERROR) {
-      if (_wsConnected) DASHLY_LOG(">>> WS disconnected");
+      if (_wsConnected) DASHLY_LOGF(">>> WS disconnected (heap=%lu)\n", (unsigned long)freeHeap());
       _wsConnected = false;
       _wsJoined = false;
       // Exponential backoff: a server/network outage must not become a TLS
@@ -760,7 +816,7 @@ private:
       }
       if (status == "ok" && !_wsJoined) {
         _wsJoined = true;
-        DASHLY_LOGF(">>> WS joined %s\n", topic.c_str());
+        DASHLY_LOGF(">>> WS joined %s (heap=%lu)\n", topic.c_str(), (unsigned long)freeHeap());
         trackPresence();
         _needPresence = true;  // HTTP task sends presence
         _pollNow = true;       // HTTP task re-syncs the command queue after (re)connect
@@ -850,7 +906,7 @@ private:
     // 2b. Firmware update: once per boot, or when the dashboard asked for one.
     //     Runs here (HTTP task) because it needs the network; a running update
     //     owns this tick, and a successful one restarts the board.
-    if (!_otaBootChecked || _otaRequested) {
+    if (_otaEnabled && (!_otaBootChecked || _otaRequested)) {
       _otaBootChecked = true;   // set first: a failed check must not retry in a loop
       _otaRequested = false;
       if (runOtaUpdate()) return;
@@ -869,8 +925,14 @@ private:
 
     // 5. Command-queue poll: safety net + re-sync after every WebSocket (re)connect
     if (_commandPollEnabled && _presenceOnlineSent) {
-      unsigned long interval = _realtimeMode ? _commandPollIntervalMs
-                                             : (_commandPollIntervalMs < 1200 ? _commandPollIntervalMs : 1200);
+      // Realtime is a bonus, never a promise. This socket can flap (a TLS
+      // handshake on a small-heap chip, a router hop), and taking the relaxed
+      // cadence merely because realtime is *enabled* turned every flap into a
+      // 10 s command delay: the relay switched 10-15 s after the tap, and taps
+      // pressed meanwhile trickled out one poll at a time. Poll fast until the
+      // join is real; only a joined socket earns the relaxed interval.
+      const unsigned long fastMs = _commandPollIntervalMs < 1200 ? _commandPollIntervalMs : 1200;
+      unsigned long interval = _wsJoined ? _commandPollIntervalMs : fastMs;
       bool fast = (_pollNow || !_syncDone) && _lastPollOk;  // re-sync / backlog drain: quick, but never a hot loop
       bool due = (now - _lastCommandPollMs >= interval) || (fast && (now - _lastCommandPollMs >= 300));
       if (due) {
@@ -981,7 +1043,7 @@ private:
       if (pin.length() > 0 && _syncDone) {
         if (pin == OTA_COMMAND_PIN) {
           // Reserved: a firmware-update nudge, never a sketch pin write.
-          _otaRequested = true;
+          if (_otaEnabled) _otaRequested = true;
         } else {
           bool alreadyDelivered = consumeSeen(pin, value, millis());
           if (!alreadyDelivered) pushPolledCommand(pin, value);
@@ -1238,6 +1300,11 @@ private:
       }
       if (code > 0) outBody = _http.getString();
       _http.end();
+      // Hand the idle TLS buffers back to the socket that needs them: with the
+      // WebSocket joined, holding a second session is what starves a small board.
+      if (_httpKeepAliveWithWs && _wsJoined) {
+        _secure.stop();  // next request re-arms it; only the idle session is freed
+      }
       if (code > 0) {
         _lastHttpCode = code;
         DASHLY_GIVE(_httpLock);

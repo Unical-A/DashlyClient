@@ -3,6 +3,19 @@
 ## 2.4.1 — 2026-12-09
 
 ### Fixed
+- **The socket gets the memory it needs on a small board.** The firmware kept two
+  TLS sessions alive at once — the HTTP task's keep-alive and the WebSocket's own.
+  On an ESP32-C3 that is why the socket flapped: every reconnect needed a fresh
+  handshake on top of both. While the socket is **joined**, the idle HTTPS session
+  is released (~30 KB back to the heap); telemetry pays one handshake per send (a
+  few hundred ms, every 10-30 s) and the command path never pays it. Opt out with
+  `setHttpKeepAliveWhenRealtime(false)`.
+- **A dropped socket no longer costs 10 s per command.** The command-queue safety
+  net polled every 10 s whenever realtime was merely *enabled*, so a board whose
+  socket flapped switched the relay 10-15 s after the tap, and taps pressed in
+  between trickled out one poll at a time. The relaxed cadence now requires an
+  actually joined socket; until then the poll runs at ~1.2 s (a floor, never the
+  happy path). A board with realtime off is therefore no slower than one with it on.
 - **Realtime now actually joins, so commands are instant.** The WebSocket
   connected, but the channel join was refused by Supabase Realtime with
   `unmatched topic`: the wire topic must carry the `realtime:` prefix that
@@ -17,6 +30,13 @@
   under `DASHLY_DEBUG`.
 
 ### Added
+- **`setOtaEnabled(false)`** — no boot-time OTA check, and a `$ota` command is
+  acknowledged but ignored. For boards whose spare heap cannot afford the extra TLS
+  session the OTA probe opens at boot (a small ESP32-C3 already running the
+  realtime socket and the HTTP task).
+- **`freeHeap()`**, plus the free heap in the `WS connected` / `WS joined` /
+  `WS disconnected` log lines, so a memory-starved socket is visible instead of
+  mysterious.
 - **Debug visibility (`#define DASHLY_DEBUG`):** raw inbound WS frames, the join
   reply status, and whether each command arrived `via WS` (instant) or `via POLL`
   (the safety net).
