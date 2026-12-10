@@ -1,5 +1,16 @@
 # DashlyClient changelog
 
+## 2.4.3 — 2026-12-10
+
+### Fixed
+- **One command, one actuation.** A single tap could click a relay 2-4 times: the
+  same command reaches the board up to three ways (the dashboard's own realtime
+  broadcast, the gateway's broadcast, and the queued row the poll re-delivers while
+  its ack is still in flight), and every copy was executed. `dispatchIncoming` now
+  drops an identical pin+value delivered again within 1.5 s, the WS↔poll "already
+  delivered" memory is no longer consumed by the first poll (a slow ack used to
+  re-execute the same row), and the WS duplicate window widened to 1.5 s.
+
 ## 2.4.2 — 2026-12-10
 
 2.4.1 exists in the Arduino index with the **older** header (the index picked the

@@ -10,6 +10,15 @@
  *   - MINOR: backward-compatible features (new setters, optional query params)
  *   - PATCH: bug fixes only
  *
+ * v2.4.3 (2026-12): one command, one actuation.
+ *   - FIXED: a single tap could click a relay 2-4 times. The same command reaches
+ *     the board up to three ways (the dashboard's own broadcast, the gateway's
+ *     broadcast, and the queued row the poll re-delivers while its ack is behind),
+ *     and every copy was actuated. `dispatchIncoming` now drops an identical
+ *     pin+value delivered again within 1.5 s, and the WS→poll "already delivered"
+ *     memory is no longer consumed by the first poll (so a slow ack cannot make
+ *     the same row execute again).
+ *
  * v2.4.2 (2026-12): the fixes below are actually installable.
  *   (2.4.1 was ingested by the Arduino index before these landed, so that version
  *   number ships the older header — 2.4.2 is the same code the repo has now.)
@@ -107,7 +116,7 @@
  *   when Realtime WebSocket broadcast is missed. Device virtualWrite uses queue=0
  *   so telemetry/status does not echo back through the command queue.
  */
-#define DASHLY_CLIENT_VERSION "2.4.2"
+#define DASHLY_CLIENT_VERSION "2.4.3"
 
 // Offline ring-buffer capacity (readings held across an outage). Oldest are
 // evicted first when full. Override before including this header, e.g.
@@ -408,7 +417,9 @@ public:
   bool virtualWrite(const char* pin, float value) { return virtualWrite(pin, String(value, 2)); }
 
 private:
-  static constexpr unsigned long WS_DEDUPE_MS = 400;
+  static constexpr unsigned long WS_DEDUPE_MS = 1500;
+  /** Same pin+value actuated again inside this window is a duplicate delivery. */
+  static constexpr unsigned long EXEC_DEDUPE_MS = 1500;
   static constexpr unsigned long SEEN_TTL_MS = 600000UL;  // WS-delivered commands are remembered for 10 min
   /** Longest value that fits one queue slot (`Msg::value` minus the terminator). */
   static constexpr size_t MAX_QUEUED_VALUE_LEN = 47;
@@ -515,6 +526,9 @@ private:
   MsgQueue _in;
   Seen _seen[32] = {};
   uint8_t _seenNext = 0;
+  char _lastExecPin[16] = "";
+  char _lastExecValue[24] = "";
+  unsigned long _lastExecAt = 0;
   char _lastWsPin[16] = "";
   char _lastWsValue[48] = "";
   unsigned long _lastWsAt = 0;
@@ -584,6 +598,19 @@ private:
       bool ok = _in.pop(m);
       DASHLY_GIVE(_qLock);
       if (!ok) break;
+      // One command, one actuation. The same pin+value can arrive several times
+      // (dashboard broadcast + gateway broadcast + a poll re-delivering a row whose
+      // ack is still in flight); executing every copy clicked a relay 2-4 times per
+      // tap. A repeat inside the window is the same intent.
+      unsigned long nowMs = millis();
+      if (strcmp(_lastExecPin, m.pin) == 0 && strcmp(_lastExecValue, m.value) == 0 &&
+          (nowMs - _lastExecAt) < EXEC_DEDUPE_MS) {
+        DASHLY_LOGF(">>> cmd duplicate skipped: %s=%s\n", m.pin, m.value);
+        continue;
+      }
+      dashlyCopy(_lastExecPin, m.pin, sizeof(_lastExecPin));
+      dashlyCopy(_lastExecValue, m.value, sizeof(_lastExecValue));
+      _lastExecAt = nowMs;
       if (_callback) _callback(String(m.pin), String(m.value));
     }
   }
@@ -630,7 +657,9 @@ private:
         continue;
       }
       if (strcmp(s.pin, pin.c_str()) == 0 && strcmp(s.value, value.c_str()) == 0) {
-        s.used = false;
+        // NOT consumed here: while the ack is in flight the same row is returned by
+        // several polls, and clearing the memory let each poll actuate it again.
+        // The entry expires on its own TTL.
         found = true;
         break;
       }
