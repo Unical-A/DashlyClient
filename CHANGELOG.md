@@ -1,5 +1,15 @@
 # DashlyClient changelog
 
+## 2.4.2 — 2026-12-10
+
+2.4.1 exists in the Arduino index with the **older** header (the index picked the
+tag up before the three fixes below landed), so this release is the same code as
+the 2.4.1 tag *should* have been. Install 2.4.2, not 2.4.1.
+
+Same content as the 2.4.1 notes that follow: the realtime join fix, the idle-HTTPS
+release that keeps a small board's socket up, the ~1.2 s command poll floor, the
+OTA opt-out and the heap logging.
+
 ## 2.4.1 — 2026-12-09
 
 ### Fixed

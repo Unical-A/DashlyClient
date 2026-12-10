@@ -10,6 +10,10 @@
  *   - MINOR: backward-compatible features (new setters, optional query params)
  *   - PATCH: bug fixes only
  *
+ * v2.4.2 (2026-12): the fixes below are actually installable.
+ *   (2.4.1 was ingested by the Arduino index before these landed, so that version
+ *   number ships the older header — 2.4.2 is the same code the repo has now.)
+ *
  * v2.4.1 (2026-12): Realtime actually joins — commands become instant.
  *   - FIXED: the board held TWO TLS sessions at once (the HTTP task's keep-alive
  *     and the WebSocket's own). On an ESP32-C3 that is what made the socket flap:
@@ -103,7 +107,7 @@
  *   when Realtime WebSocket broadcast is missed. Device virtualWrite uses queue=0
  *   so telemetry/status does not echo back through the command queue.
  */
-#define DASHLY_CLIENT_VERSION "2.4.1"
+#define DASHLY_CLIENT_VERSION "2.4.2"
 
 // Offline ring-buffer capacity (readings held across an outage). Oldest are
 // evicted first when full. Override before including this header, e.g.
