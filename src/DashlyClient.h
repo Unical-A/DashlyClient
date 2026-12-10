@@ -10,6 +10,16 @@
  *   - MINOR: backward-compatible features (new setters, optional query params)
  *   - PATCH: bug fixes only
  *
+ * v2.4.4 (2026-12): keep the HTTP connection alive while the command queue drains.
+ *   - FIXED (regression from 2.4.3): releasing the idle HTTPS session *after every
+ *     request* made each command poll and each ack pay a fresh TLS handshake
+ *     (~250-400 ms). A poll cycle of 1 GET + N acks could not finish inside the
+ *     1.2 s interval, so the queue fell behind, acks landed 5-40 s late and the
+ *     relay reacted in bursts — read by users as "one tap, many actions". The
+ *     session is now released only after 5 s of HTTP silence: the socket still
+ *     gets its memory back between telemetry bursts, and the command path keeps
+ *     its keep-alive.
+ *
  * v2.4.3 (2026-12): one command, one actuation.
  *   - FIXED: a single tap could click a relay 2-4 times. The same command reaches
  *     the board up to three ways (the dashboard's own broadcast, the gateway's
@@ -116,7 +126,7 @@
  *   when Realtime WebSocket broadcast is missed. Device virtualWrite uses queue=0
  *   so telemetry/status does not echo back through the command queue.
  */
-#define DASHLY_CLIENT_VERSION "2.4.3"
+#define DASHLY_CLIENT_VERSION "2.4.4"
 
 // Offline ring-buffer capacity (readings held across an outage). Oldest are
 // evicted first when full. Override before including this header, e.g.
@@ -196,14 +206,17 @@ typedef WiFiClientSecure DashlySecureClient;
 #define DASHLY_HAS_OTA 0
 #endif
 
-// The WebSockets library may be installed (angle-bracket search) OR vendored next
-// to the sketch (quote search). Missing it silently degrades a board to HTTP-only:
-// no realtime, no instant commands — which is easy to misread as "offline forever".
-#if __has_include(<WebSocketsClient.h>)
+// Realtime needs the WebSockets library (Links2004/arduinoWebSockets). The
+// include below is PLAIN and unconditional on purpose — do not wrap it in
+// __has_include: Arduino only puts a library's headers on the compile path when it
+// finds an #include for them while building, so a probe always evaluated to false
+// and every board silently compiled WITHOUT realtime ("commands take a second").
+// `library.properties` declares depends=WebSockets, so Library Manager installs it
+// with this library; nothing has to be added to a sketch by hand.
+// Opt out explicitly with -DDASHLY_NO_REALTIME (a board that genuinely cannot
+// afford the socket's RAM).
+#ifndef DASHLY_NO_REALTIME
 #include <WebSocketsClient.h>
-#define DASHLY_HAS_REALTIME 1
-#elif __has_include("WebSocketsClient.h")
-#include "WebSocketsClient.h"
 #define DASHLY_HAS_REALTIME 1
 #else
 #define DASHLY_HAS_REALTIME 0
@@ -420,6 +433,8 @@ private:
   static constexpr unsigned long WS_DEDUPE_MS = 1500;
   /** Same pin+value actuated again inside this window is a duplicate delivery. */
   static constexpr unsigned long EXEC_DEDUPE_MS = 1500;
+  /** HTTP silence after which the idle TLS session is handed back to the socket. */
+  static constexpr unsigned long DASHLY_IDLE_RELEASE_MS = 5000;
   static constexpr unsigned long SEEN_TTL_MS = 600000UL;  // WS-delivered commands are remembered for 10 min
   /** Longest value that fits one queue slot (`Msg::value` minus the terminator). */
   static constexpr size_t MAX_QUEUED_VALUE_LEN = 47;
@@ -508,6 +523,8 @@ private:
   /** Keep the HTTP TLS session alive while the WS is joined (see
    *  setHttpKeepAliveWhenRealtime). Default true = release it. */
   bool _httpKeepAliveWithWs = true;
+  /** Last time the HTTP task touched the network (the idle-release clock). */
+  unsigned long _lastHttpActivityMs = 0;
 
   String _projectId, _sbUrl, _sbAnon, _topic, _presenceKey = "device";
   String _wsHost, _wsPath;
@@ -956,6 +973,9 @@ private:
     // 4. Fallback pin polling (only when the Realtime transport is not in use)
     if (!_realtimeMode) runHttpFallback();
 
+    // 4b. Idle TLS release (see releaseIdleHttpSession).
+    releaseIdleHttpSession(now);
+
     // 5. Command-queue poll: safety net + re-sync after every WebSocket (re)connect
     if (_commandPollEnabled && _presenceOnlineSent) {
       // Realtime is a bonus, never a promise. This socket can flap (a TLS
@@ -1310,6 +1330,7 @@ private:
   // ESP32: one persistent TLS connection, reused by every request (no handshake per request).
   int httpRequest(const char* method, const char* fullUrl, const char* payload, String& outBody) {
     outBody = "";
+    _lastHttpActivityMs = millis();
     DASHLY_TAKE(_httpLock);
     int code = -1;
     for (int attempt = 0; attempt < 2; ++attempt) {
@@ -1333,11 +1354,9 @@ private:
       }
       if (code > 0) outBody = _http.getString();
       _http.end();
-      // Hand the idle TLS buffers back to the socket that needs them: with the
-      // WebSocket joined, holding a second session is what starves a small board.
-      if (_httpKeepAliveWithWs && _wsJoined) {
-        _secure.stop();  // next request re-arms it; only the idle session is freed
-      }
+      // The TLS session is released by httpStep() once the queue has been quiet
+      // for a while — never here: a poll + its acks would each pay a handshake,
+      // which is exactly what made the queue fall behind (2.4.3 regression).
       if (code > 0) {
         _lastHttpCode = code;
         DASHLY_GIVE(_httpLock);
@@ -1348,6 +1367,18 @@ private:
     _lastHttpCode = code;
     DASHLY_GIVE(_httpLock);
     return code;
+  }
+
+  /** Free the idle HTTPS session once the command queue has been quiet for a
+   *  while. Called from the HTTP task; the lock keeps it away from live requests. */
+  void releaseIdleHttpSession(unsigned long now) {
+    if (!_httpKeepAliveWithWs || !_wsJoined || !_secureInit) return;
+    if (now - _lastHttpActivityMs < DASHLY_IDLE_RELEASE_MS) return;
+    DASHLY_TAKE(_httpLock);
+    _secure.stop();
+    _lastHttpActivityMs = now;  // don't spin on stop() while nothing happens
+    DASHLY_GIVE(_httpLock);
+    DASHLY_LOGF(">>> http: released idle TLS (heap=%lu)\n", (unsigned long)freeHeap());
   }
 #else
   // ESP8266 / other: one connection per request (low memory use).

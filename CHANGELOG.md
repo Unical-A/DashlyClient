@@ -1,5 +1,24 @@
 # DashlyClient changelog
 
+## 2.4.4 — 2026-12-10
+
+### Fixed
+- **Install and it works — no sketch edits, no flags.** The realtime include was
+  wrapped in `__has_include`, and Arduino only adds a library's headers to the
+  compile path when it finds an `#include` for them, so the probe always evaluated
+  to false: every board compiled *without* realtime and every command waited for
+  the 1.2 s poll. The include is plain now and `depends=WebSockets` makes Library
+  Manager install the dependency, so `#include <DashlyClient.h>` is the only line
+  a customer needs. A board that genuinely cannot afford the socket can opt out
+  with `-DDASHLY_NO_REALTIME`.
+- **Regression from 2.4.3, and it mattered.** Releasing the idle HTTPS session after
+  *every* request made each command poll and each ack pay a fresh TLS handshake
+  (~250-400 ms). A poll cycle (1 GET + N acks) could no longer finish inside the
+  1.2 s interval, the queue fell behind, acks landed 5-40 s late and the relay
+  reacted in bursts — which reads as "one tap, many actions". The session is now
+  released only after **5 s of HTTP silence**, so the socket still recovers the
+  memory between telemetry bursts and the command path keeps its keep-alive.
+
 ## 2.4.3 — 2026-12-10
 
 ### Fixed
