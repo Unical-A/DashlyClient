@@ -10,6 +10,16 @@
  *   - MINOR: backward-compatible features (new setters, optional query params)
  *   - PATCH: bug fixes only
  *
+ * v2.5.0 (2026-12): QR onboarding — no token in a sketch.
+ *   - ADDED `beginAuto(claimCode)`: the board reads its token from NVS. With none it
+ *     sits in pairing mode and polls GET /api/device/pair every 3 s; the moment the
+ *     printed code is claimed, the token is stored in NVS and the device is live.
+ *     A power cycle never loses a paired device.
+ *   - ADDED `factoryReset()` (wipe the token, back to pairing with the SAME printed
+ *     code) and `hasToken()/pairing()/claimCode()` for sketch feedback.
+ *   - ADDED 401 recovery: a board whose project token was rotated (device sold or
+ *     removed) wipes itself after three consecutive 401s and becomes claimable again.
+ *
  * v2.4.4 (2026-12): keep the HTTP connection alive while the command queue drains.
  *   - FIXED (regression from 2.4.3): releasing the idle HTTPS session *after every
  *     request* made each command poll and each ack pay a fresh TLS handshake
@@ -126,7 +136,7 @@
  *   when Realtime WebSocket broadcast is missed. Device virtualWrite uses queue=0
  *   so telemetry/status does not echo back through the command queue.
  */
-#define DASHLY_CLIENT_VERSION "2.4.4"
+#define DASHLY_CLIENT_VERSION "2.5.0"
 
 // Offline ring-buffer capacity (readings held across an outage). Oldest are
 // evicted first when full. Override before including this header, e.g.
@@ -184,6 +194,7 @@ typedef BearSSL::WiFiClientSecure DashlySecureClient;
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
+#include <Preferences.h>   // NVS: the paired device token survives reboots
 #include <Update.h>
 #include <mbedtls/md.h>
 #include <freertos/FreeRTOS.h>
@@ -324,6 +335,50 @@ public:
 #endif
   }
   void setQueueFallbackPin(const char* pin) { if (pin && *pin) _fallbackPin = String(pin); }
+
+  // ── QR onboarding (2.5.0) ───────────────────────────────────────────────────
+  /**
+   * Start the transport with a printed claim code instead of a token.
+   *
+   * If NVS already holds a token (this board was paired before) it is used and the
+   * claim code is ignored — a power cycle must never lose a working device. With no
+   * token the board sits in PAIRING mode: every 3 s it asks the server "has anyone
+   * claimed my code yet?", and the moment it is claimed it stores the token in NVS
+   * and becomes a normal device. No token is ever typed into a sketch.
+   *
+   * `claimCode` is the sticker code (dashes/spaces are ignored, case-insensitive).
+   */
+  bool beginAuto(const char* claimCode) {
+    _claimCode = normalizeClaimCodeLocal(claimCode);
+    if (loadTokenFromNvs()) {
+      DASHLY_LOG(">>> Dashly: paired already, using the saved token");
+    } else {
+      _pairingMode = _claimCode.length() > 0;
+      DASHLY_LOGF(">>> Dashly: pairing mode for %s\n", _claimCode.c_str());
+    }
+    return beginRealtimeAuto(_presenceKey.c_str());
+  }
+
+  /** True once a token is known (from NVS or the constructor). */
+  bool hasToken() const { return _token && *_token; }
+  /** The sticker code this board pairs with (empty when it was given a token). */
+  String claimCode() const { return _claimCode; }
+  /** True while the board is waiting to be claimed. */
+  bool pairing() const { return _pairingMode; }
+
+  /**
+   * Forget the pairing and wipe the stored token. Call it from a physical reset
+   * (button held for a few seconds) or before giving the device to someone else:
+   * the board returns to pairing mode and the SAME printed code works again.
+   */
+  void factoryReset() {
+    clearTokenNvs();
+    _savedToken = "";
+    _token = "";
+    _authFailCount = 0;
+    _pairingMode = _claimCode.length() > 0;
+    DASHLY_LOG(">>> Dashly: factory reset, back to pairing");
+  }
 
   // ── Offline buffer controls (v2.2.0 semantics, kept in 2.3.0) ────────────
   /** Enable/disable the offline ring buffer (default on). */
@@ -525,6 +580,12 @@ private:
   bool _httpKeepAliveWithWs = true;
   /** Last time the HTTP task touched the network (the idle-release clock). */
   unsigned long _lastHttpActivityMs = 0;
+  /** QR onboarding state (see beginAuto). */
+  String _claimCode;
+  String _savedToken;
+  bool _pairingMode = false;
+  unsigned long _lastPairTryMs = 0;
+  uint8_t _authFailCount = 0;
 
   String _projectId, _sbUrl, _sbAnon, _topic, _presenceKey = "device";
   String _wsHost, _wsPath;
@@ -605,6 +666,101 @@ private:
 #else
     return false;
 #endif
+  }
+
+  // ---------- QR onboarding: pairing + NVS token ----------
+  static String normalizeClaimCodeLocal(const char* raw) {
+    String out;
+    if (!raw) return out;
+    for (const char* p = raw; *p; ++p) {
+      char c = *p;
+      if (c == ' ' || c == '-' || c == '_') continue;
+      if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+      out += c;
+    }
+    return out;
+  }
+
+  String hardwareId() const {
+#if defined(ESP32) || defined(ESP8266)
+    return WiFi.macAddress();
+#else
+    return String("unknown");
+#endif
+  }
+
+  bool loadTokenFromNvs() {
+#if defined(ESP32)
+    Preferences prefs;
+    if (!prefs.begin("dashly", true)) return false;
+    String saved = prefs.getString("token", "");
+    prefs.end();
+    if (saved.length() == 0) return false;
+    _savedToken = saved;
+    _token = _savedToken.c_str();
+    return true;
+#else
+    return false;
+#endif
+  }
+
+  void saveTokenToNvs(const String& token) {
+    _savedToken = token;
+    _token = _savedToken.c_str();
+#if defined(ESP32)
+    Preferences prefs;
+    if (prefs.begin("dashly", false)) {
+      prefs.putString("token", token);
+      prefs.end();
+    }
+#endif
+  }
+
+  void clearTokenNvs() {
+#if defined(ESP32)
+    Preferences prefs;
+    if (prefs.begin("dashly", false)) {
+      prefs.remove("token");
+      prefs.end();
+    }
+#endif
+  }
+
+  /** One pairing poll (throttled to 3 s by the caller); runs in the HTTP task. */
+  void pairStep(unsigned long now) {
+    if (!_pairingMode) return;
+    if (_lastPairTryMs != 0 && (now - _lastPairTryMs) < 3000) return;
+    _lastPairTryMs = now;
+
+    String body;
+    String url = normalizeBase(_baseUrl) + "/api/device/pair?code=" + urlEncode(_claimCode) +
+                 "&hw=" + urlEncode(hardwareId());
+    int code = doGet(url.c_str(), body);
+    if (code == 200 && body.length() > 0) {
+      JsonDocument doc;
+      if (deserializeJson(doc, body) == DeserializationError::Ok) {
+        String status = doc["status"] | "";
+        if (status == "paired") {
+          String token = doc["token"] | "";
+          if (token.length() > 0) {
+            saveTokenToNvs(token);
+            _pairingMode = false;
+            _needPresence = true;
+            DASHLY_LOG(">>> Dashly: claimed — token saved, device is live");
+          } else {
+            DASHLY_LOG(">>> Dashly: claimed, but this board already used its token (re-issue needed)");
+          }
+        } else if (status == "revoked") {
+          _pairingMode = false;
+          DASHLY_LOG(">>> Dashly: this device was reported stolen; pairing refused");
+        }
+      }
+      return;
+    }
+    if (code == 404) {
+      _pairingMode = false;
+      DASHLY_LOG(">>> Dashly: claim code unknown to the server (production error)");
+    }
   }
 
   // ---------- delivering commands to the sketch ----------
@@ -938,6 +1094,12 @@ private:
         }
         return;
       }
+    }
+
+    // 1b. Pairing: a board with no token waits to be claimed instead of talking.
+    if (_pairingMode) {
+      pairStep(now);
+      return;
     }
 
     // 2. Presence (carries the firmware/client version report, TASK-044)
@@ -1365,6 +1527,15 @@ private:
       _secure.stop();  // stale/broken connection: the next attempt reconnects
     }
     _lastHttpCode = code;
+    // Sold / removed device: the gateway rotates the project token, so a board whose
+    // token is unknown answers 401 everywhere. Three consecutive ones mean "you are
+    // no longer owned": wipe the token and go back to pairing, where the printed code
+    // can be claimed again. Transient auth blips are absorbed by the counter.
+    if (code == 401 && !_pairingMode && _claimCode.length() > 0) {
+      if (++_authFailCount >= 3) factoryReset();
+    } else if (code > 0 && code != 401) {
+      _authFailCount = 0;
+    }
     DASHLY_GIVE(_httpLock);
     return code;
   }

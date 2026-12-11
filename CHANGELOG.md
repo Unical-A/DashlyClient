@@ -1,5 +1,21 @@
 # DashlyClient changelog
 
+## 2.5.0 — 2026-12-10
+
+### Added
+- **QR onboarding: no token in a sketch.** `beginAuto(claimCode)` starts the board
+  with the sticker code instead of an auth token. If NVS already holds a token the
+  board just runs (a power cycle never loses a paired device); with no token it sits
+  in **pairing mode**, polls `GET /api/device/pair` every 3 s, and the moment the
+  code is claimed it stores the token in NVS and becomes a normal device.
+- **`factoryReset()`** wipes the stored token and returns to pairing, so the SAME
+  printed code works again (selling the device, or a physical reset button).
+- **`hasToken()`, `pairing()`, `claimCode()`** so a sketch can show the state on its
+  own LED/serial without guessing.
+- **401 recovery:** if the project token is rotated remotely (device removed or
+  reported), three consecutive 401s wipe the board's token and it becomes claimable
+  again — a sold module never bricks itself.
+
 ## 2.4.4 — 2026-12-10
 
 ### Fixed
