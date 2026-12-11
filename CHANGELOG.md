@@ -1,5 +1,16 @@
 # DashlyClient changelog
 
+## 2.5.1 — 2026-12-11
+
+### Fixed
+- **A real second press is no longer swallowed.** The 1.5 s execution dedupe added in
+  2.4.3 treated any identical pin+value inside its window as a duplicate delivery, so
+  tapping a relay on → off → on quickly left the board on the wrong state while the
+  dashboard showed the right one ("the buttons' state doesn't work"). The dashboard now
+  sends a single realtime hint and the queue row is skipped once seen, so the window
+  only has to cover a simultaneous burst: **250 ms** (the WS duplicate window drops from
+  1.5 s to 400 ms for the same reason).
+
 ## 2.5.0 — 2026-12-10
 
 ### Added

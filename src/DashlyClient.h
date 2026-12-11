@@ -10,6 +10,14 @@
  *   - MINOR: backward-compatible features (new setters, optional query params)
  *   - PATCH: bug fixes only
  *
+ * v2.5.1 (2026-12): duplicate suppression that does not eat real taps.
+ *   - FIXED: the 1.5 s execution dedupe (2.4.3) swallowed a legitimate second command
+ *     for the same pin+value inside its window. Tapping a relay on → off → on quickly
+ *     left the board on the wrong state while the dashboard showed the right one
+ *     ("the buttons' state doesn't work"). Duplicate DELIVERY of one command is now
+ *     prevented at its sources (the dashboard sends a single hint, the queue row is
+ *     skipped once seen), so the window only has to cover a burst: 250 ms.
+ *
  * v2.5.0 (2026-12): QR onboarding — no token in a sketch.
  *   - ADDED `beginAuto(claimCode)`: the board reads its token from NVS. With none it
  *     sits in pairing mode and polls GET /api/device/pair every 3 s; the moment the
@@ -136,7 +144,7 @@
  *   when Realtime WebSocket broadcast is missed. Device virtualWrite uses queue=0
  *   so telemetry/status does not echo back through the command queue.
  */
-#define DASHLY_CLIENT_VERSION "2.5.0"
+#define DASHLY_CLIENT_VERSION "2.5.1"
 
 // Offline ring-buffer capacity (readings held across an outage). Oldest are
 // evicted first when full. Override before including this header, e.g.
@@ -485,9 +493,14 @@ public:
   bool virtualWrite(const char* pin, float value) { return virtualWrite(pin, String(value, 2)); }
 
 private:
-  static constexpr unsigned long WS_DEDUPE_MS = 1500;
-  /** Same pin+value actuated again inside this window is a duplicate delivery. */
-  static constexpr unsigned long EXEC_DEDUPE_MS = 1500;
+  static constexpr unsigned long WS_DEDUPE_MS = 400;
+  /**
+   * Same pin+value executed again inside this window is a duplicate DELIVERY.
+   * Deliberately tiny: it covers the burst where one command arrives twice at once
+   * (a realtime hint plus a queue row), and must never be longer than a human's
+   * fastest double tap — a 1.5 s window ate real presses.
+   */
+  static constexpr unsigned long EXEC_DEDUPE_MS = 250;
   /** HTTP silence after which the idle TLS session is handed back to the socket. */
   static constexpr unsigned long DASHLY_IDLE_RELEASE_MS = 5000;
   static constexpr unsigned long SEEN_TTL_MS = 600000UL;  // WS-delivered commands are remembered for 10 min
