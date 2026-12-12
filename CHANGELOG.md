@@ -1,5 +1,14 @@
 # DashlyClient changelog
 
+## 2.5.2 — 2026-12-12
+
+### Fixed
+- **The 10 s queue poll is gone: 1.5 s by default.** The poll is also what ACKS a
+  command, so with a joined socket a 10 s cadence left queued rows pending for 30-45 s;
+  the board then replayed them in a burst, relays switched "on their own" and the
+  dashboard disagreed with the hardware. A sketch that called
+  `setCommandPollIntervalMs(10000)` should drop that line (or set 1200-1500).
+
 ## 2.5.1 — 2026-12-11
 
 ### Fixed

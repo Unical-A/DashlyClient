@@ -10,6 +10,8 @@
  *   - MINOR: backward-compatible features (new setters, optional query params)
  *   - PATCH: bug fixes only
  *
+ * v2.5.2 (2026-12): a 1.5 s queue poll (was 10 s) so acks cannot pile up.
+ *
  * v2.5.1 (2026-12): duplicate suppression that does not eat real taps.
  *   - FIXED: the 1.5 s execution dedupe (2.4.3) swallowed a legitimate second command
  *     for the same pin+value inside its window. Tapping a relay on → off → on quickly
@@ -144,7 +146,7 @@
  *   when Realtime WebSocket broadcast is missed. Device virtualWrite uses queue=0
  *   so telemetry/status does not echo back through the command queue.
  */
-#define DASHLY_CLIENT_VERSION "2.5.1"
+#define DASHLY_CLIENT_VERSION "2.5.2"
 
 // Offline ring-buffer capacity (readings held across an outage). Oldest are
 // evicted first when full. Override before including this header, e.g.
@@ -604,7 +606,14 @@ private:
   String _wsHost, _wsPath;
   unsigned long _presenceIntervalMs = 30000, _lastPresenceMs = 0, _presenceRetryAt = 0;
   unsigned long _pollIntervalMs = 900, _lastPollMs = 0;
-  unsigned long _commandPollIntervalMs = 10000, _lastCommandPollMs = 0;
+  /**
+   * Queue-poll cadence while the socket is joined. 1.5 s, not 10 s: the poll is also
+   * what ACKS commands, so a slow poll leaves rows pending for tens of seconds and
+   * the board then replays them in bursts (relays switching "on their own", UI and
+   * hardware disagreeing — 2026-12-12). A joined socket still delivers the command
+   * itself instantly; this only keeps the queue clean.
+   */
+  unsigned long _commandPollIntervalMs = 1500, _lastCommandPollMs = 0;
   unsigned long _lastBootstrapTry = 0, _sendRetryAt = 0, _lastHeartbeatMs = 0;
   unsigned long _wsReconnectMs = WS_RECONNECT_MIN_MS;
   uint32_t _lastCommandId = 0;
