@@ -1,5 +1,29 @@
 # DashlyClient changelog
 
+## 2.5.4 — 2026-12-12
+
+### Changed
+- **A sketch no longer needs tuning defines.** Two things forced hand-written
+  `#define`s into a working sketch, and both are now the library's job:
+  - **Task stacks.** The defaults (10240 / 16384 bytes) were too small for a TLS
+    handshake on an ESP32-C3, so a sketch had to raise them. Defaults are now
+    16384 / 20480, and if the heap still cannot spare that the transport retries
+    with halved stacks instead of failing to start — a failed start used to look
+    like "the dashboard is slow", which is a symptom nobody can act on.
+  - **Offline ring.** The replay ring now allocates on the first buffered reading
+    rather than reserving 32 slots in every build. With
+    `setOfflineBufferEnabled(false)` a relays-only board pays nothing, so
+    `DASHLY_OFFLINE_BUFFER_CAPACITY 8` can be deleted from a sketch.
+
+### Fixed
+- **The ESP8266 build compiles again.** The idle-TLS release added in 2.4.4 was
+  called from `httpStep()`, which also builds for the ESP8266 — where that
+  function does not exist. Every ESP8266 sketch has failed to compile since
+  2.4.4; the ESP32-only CI never compiled it, so nothing caught it. The call is
+  now compiled only for ESP32, and CI builds both targets.
+- A failed task start is retried on the next `run()` instead of leaving the
+  transport half-started.
+
 ## 2.5.3 — 2026-12-12
 
 ### Fixed

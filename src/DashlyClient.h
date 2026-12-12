@@ -10,6 +10,18 @@
  *   - MINOR: backward-compatible features (new setters, optional query params)
  *   - PATCH: bug fixes only
  *
+ * v2.5.4 (2026-12): nothing to tune, and the ESP8266 build works again.
+ *   - FIXED: the idle-TLS release added in 2.4.4 was called from a function that
+ *     also builds for the ESP8266, where it does not exist — so every ESP8266
+ *     sketch failed to compile from 2.4.4 on. Nobody noticed because only the
+ *     ESP32 target was ever compiled; CI now builds both.
+ *   - Task stacks default to 16384/20480 bytes (was 10240/16384, too small for a
+ *     TLS handshake on a C3) and the transport retries with a smaller stack when
+ *     the heap cannot spare them, instead of failing to start and acting "slow".
+ *   - The offline replay ring is allocated on the first buffered reading, so a
+ *     board with the buffer turned off pays no RAM for it. `#define
+ *     DASHLY_OFFLINE_BUFFER_CAPACITY` is no longer needed in a sketch.
+ *
  * v2.5.3 (2026-12): the queue poll cannot be set slower than 3 s any more.
  *   - `setCommandPollIntervalMs()` is clamped to [500, 3000] ms. A sketch that asked
  *     for 10 s brought the multi-second lag back (a queued command was acked up to
@@ -152,11 +164,11 @@
  *   when Realtime WebSocket broadcast is missed. Device virtualWrite uses queue=0
  *   so telemetry/status does not echo back through the command queue.
  */
-#define DASHLY_CLIENT_VERSION "2.5.3"
+#define DASHLY_CLIENT_VERSION "2.5.4"
 
 // Offline ring-buffer capacity (readings held across an outage). Oldest are
-// evicted first when full. Override before including this header, e.g.
-//   #define DASHLY_OFFLINE_BUFFER_CAPACITY 64
+// evicted first when full, and the ring is allocated only once something is
+// actually buffered — a board with setOfflineBufferEnabled(false) never pays.
 // Each slot costs ~40 bytes plus the buffered pin/value string heap.
 #ifndef DASHLY_OFFLINE_BUFFER_CAPACITY
 #if defined(ESP8266)
@@ -178,17 +190,21 @@ static_assert(DASHLY_OFFLINE_BUFFER_CAPACITY >= 1 && DASHLY_OFFLINE_BUFFER_CAPAC
 #define DASHLY_FIRMWARE_VERSION "1.0.0"
 #endif
 
-// FreeRTOS task stacks (ESP32 only). The HTTP task needs the larger stack: a
-// TLS handshake runs inside it. Raise these if you see stack-overflow reboots
-// with many/large requests; lower them only if RAM is tight.
+// FreeRTOS task stacks (ESP32 only), in bytes. These defaults fit the smallest
+// board we support (an ESP32-C3 with two TLS sessions): a TLS handshake and the
+// OTA download run inside the HTTP task, which is why it gets the larger stack.
+// They are sized so a sketch never has to tune them; if the heap cannot spare
+// them anyway, the transport retries with smaller stacks instead of failing.
+// Override only for a specific board, and let us know so the default can follow.
 #ifndef DASHLY_WS_TASK_STACK
-#define DASHLY_WS_TASK_STACK 10240
+#define DASHLY_WS_TASK_STACK 16384
 #endif
 #ifndef DASHLY_HTTP_TASK_STACK
-#define DASHLY_HTTP_TASK_STACK 16384
+#define DASHLY_HTTP_TASK_STACK 20480
 #endif
 
 #include <ArduinoJson.h>
+#include <new>  // std::nothrow: a tight heap must fail, not reboot
 #include <string.h>
 
 #ifdef DASHLY_DEBUG
@@ -424,10 +440,12 @@ public:
   /** Drop everything held for replay (e.g. after a sensor reset). */
   void clearOfflineBuffer() {
     DASHLY_TAKE(_qLock);
-    for (uint8_t i = 0; i < DASHLY_OFFLINE_BUFFER_CAPACITY; i++) {
-      _offlineBuf[i].pin = "";
-      _offlineBuf[i].value = "";
-      _offlineBuf[i].capturedMs = 0;
+    if (_offlineBuf) {
+      for (uint8_t i = 0; i < _offlineCapacity; i++) {
+        _offlineBuf[i].pin = "";
+        _offlineBuf[i].value = "";
+        _offlineBuf[i].capturedMs = 0;
+      }
     }
     _offlineHead = 0;
     _offlineCount = 0;
@@ -458,9 +476,7 @@ public:
     if (!_qLock) _qLock = xSemaphoreCreateMutex();
     if (!_httpLock) _httpLock = xSemaphoreCreateMutex();
     _started = true;
-    BaseType_t a = xTaskCreate(wsTaskEntry, "dashly_ws", DASHLY_WS_TASK_STACK, this, 2, &_wsTask);
-    BaseType_t b = xTaskCreate(httpTaskEntry, "dashly_http", DASHLY_HTTP_TASK_STACK, this, 1, &_httpTask);
-    if (a != pdPASS || b != pdPASS) {
+    if (!startTasks()) {
       DASHLY_LOG(">>> Dashly: task start failed");
       // Let run() retry instead of leaving a half-started transport behind.
       _started = false;
@@ -656,8 +672,11 @@ private:
   char _lastWsValue[48] = "";
   unsigned long _lastWsAt = 0;
 
-  // Offline telemetry buffer (v2.2.0)
-  OfflineReading _offlineBuf[DASHLY_OFFLINE_BUFFER_CAPACITY];
+  // Offline telemetry buffer (v2.2.0). Allocated on the first buffered reading:
+  // a board that has it turned off (relays, switches) pays nothing for it, which
+  // is why a sketch no longer has to shrink the capacity by hand.
+  OfflineReading* _offlineBuf = nullptr;
+  uint8_t _offlineCapacity = 0;
   uint8_t _offlineHead = 0;
   uint8_t _offlineCount = 0;
   bool _offlineBufferEnabled = true;
@@ -697,6 +716,38 @@ private:
       self->httpStep();
       vTaskDelay(msToTicks(20));
     }
+  }
+
+  /**
+   * Starts both transport tasks, shrinking the stacks if the heap cannot spare
+   * them. Without this a small board (a C3 that already spent its RAM on TLS)
+   * failed the start silently and then looked like "the dashboard is slow",
+   * which is exactly the symptom that used to need hand-written -D defines.
+   */
+  bool startTasks() {
+    unsigned long wsBs = DASHLY_WS_TASK_STACK;
+    unsigned long httpBs = DASHLY_HTTP_TASK_STACK;
+    for (int attempt = 0; attempt < 4; attempt++) {
+      BaseType_t a = xTaskCreate(wsTaskEntry, "dashly_ws", wsBs, this, 2, &_wsTask);
+      BaseType_t b = xTaskCreate(httpTaskEntry, "dashly_http", httpBs, this, 1, &_httpTask);
+      if (a == pdPASS && b == pdPASS) {
+        if (attempt > 0) DASHLY_LOGF(">>> Dashly: reduced stacks ws=%lu http=%lu\n", wsBs, httpBs);
+        return true;
+      }
+      // Undo a half-start before retrying, or the retry stacks a second task.
+      if (a == pdPASS && _wsTask) {
+        vTaskDelete(_wsTask);
+        _wsTask = nullptr;
+      }
+      if (b == pdPASS && _httpTask) {
+        vTaskDelete(_httpTask);
+        _httpTask = nullptr;
+      }
+      wsBs /= 2;
+      httpBs /= 2;
+      if (wsBs < 8192 || httpBs < 12288) break;  // below this, TLS cannot run
+    }
+    return false;
   }
 #endif
 
@@ -895,19 +946,31 @@ private:
   }
 
   // ---------- offline buffer (v2.2.0) ----------
+  /** Allocates the replay ring on first use. Call while holding _qLock. */
+  bool ensureOfflineRing() {
+    _offlineBuf = new (std::nothrow) OfflineReading[DASHLY_OFFLINE_BUFFER_CAPACITY];
+    if (!_offlineBuf) return false;
+    _offlineCapacity = DASHLY_OFFLINE_BUFFER_CAPACITY;
+    return true;
+  }
+
   // Called WITHOUT holding _qLock (the mutex is not recursive).
   void bufferOfflineReading(const char* pin, const char* value) {
     if (!_offlineBufferEnabled || !pin || !*pin) return;
     DASHLY_TAKE(_qLock);
-    if (_offlineCount == DASHLY_OFFLINE_BUFFER_CAPACITY) {
+    if (!_offlineBuf && !ensureOfflineRing()) {  // out of heap: drop, never crash
+      DASHLY_GIVE(_qLock);
+      return;
+    }
+    if (_offlineCount == _offlineCapacity) {
       // Full: evict the oldest so the buffer always holds the most recent window.
       _offlineBuf[_offlineHead].pin = "";
       _offlineBuf[_offlineHead].value = "";
       _offlineBuf[_offlineHead].capturedMs = 0;
-      _offlineHead = (uint8_t)((_offlineHead + 1) % DASHLY_OFFLINE_BUFFER_CAPACITY);
+      _offlineHead = (uint8_t)((_offlineHead + 1) % _offlineCapacity);
       _offlineCount--;
     }
-    uint8_t slot = (uint8_t)((_offlineHead + _offlineCount) % DASHLY_OFFLINE_BUFFER_CAPACITY);
+    uint8_t slot = (uint8_t)((_offlineHead + _offlineCount) % _offlineCapacity);
     _offlineBuf[slot].pin = String(pin);
     _offlineBuf[slot].value = String(value);
     _offlineBuf[slot].capturedMs = millis();
@@ -922,7 +985,7 @@ private:
   bool replayOldestOfflineReading() {
     OfflineReading r;
     DASHLY_TAKE(_qLock);
-    if (_offlineCount == 0) {
+    if (!_offlineBuf || _offlineCount == 0) {
       DASHLY_GIVE(_qLock);
       return false;
     }
@@ -946,12 +1009,12 @@ private:
       DASHLY_TAKE(_qLock);
       // The head may have moved (clearOfflineBuffer / eviction) while we were
       // in the network: only pop when it is still the reading we just sent.
-      if (_offlineCount > 0 && _offlineBuf[_offlineHead].capturedMs == r.capturedMs &&
+      if (_offlineBuf && _offlineCount > 0 && _offlineBuf[_offlineHead].capturedMs == r.capturedMs &&
           _offlineBuf[_offlineHead].pin == r.pin && _offlineBuf[_offlineHead].value == r.value) {
         _offlineBuf[_offlineHead].pin = "";
         _offlineBuf[_offlineHead].value = "";
         _offlineBuf[_offlineHead].capturedMs = 0;
-        _offlineHead = (uint8_t)((_offlineHead + 1) % DASHLY_OFFLINE_BUFFER_CAPACITY);
+        _offlineHead = (uint8_t)((_offlineHead + 1) % _offlineCapacity);
         _offlineCount--;
       }
       DASHLY_GIVE(_qLock);
@@ -1180,8 +1243,11 @@ private:
     // 4. Fallback pin polling (only when the Realtime transport is not in use)
     if (!_realtimeMode) runHttpFallback();
 
-    // 4b. Idle TLS release (see releaseIdleHttpSession).
+#if defined(ESP32)
+    // 4b. Idle TLS release (see releaseIdleHttpSession). ESP32 only: the ESP8266
+    // transport opens one connection per request and has nothing to release.
     releaseIdleHttpSession(now);
+#endif
 
     // 5. Command-queue poll: safety net + re-sync after every WebSocket (re)connect
     if (_commandPollEnabled && _presenceOnlineSent) {
