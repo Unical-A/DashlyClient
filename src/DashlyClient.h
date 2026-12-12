@@ -10,6 +10,12 @@
  *   - MINOR: backward-compatible features (new setters, optional query params)
  *   - PATCH: bug fixes only
  *
+ * v2.5.3 (2026-12): the queue poll cannot be set slower than 3 s any more.
+ *   - `setCommandPollIntervalMs()` is clamped to [500, 3000] ms. A sketch that asked
+ *     for 10 s brought the multi-second lag back (a queued command was acked up to
+ *     10 s late, then replayed in a burst, so relays switched "on their own"). The
+ *     ceiling makes that unrepresentable: slow settings cost accuracy, not just speed.
+ *
  * v2.5.2 (2026-12): a 1.5 s queue poll (was 10 s) so acks cannot pile up.
  *
  * v2.5.1 (2026-12): duplicate suppression that does not eat real taps.
@@ -146,7 +152,7 @@
  *   when Realtime WebSocket broadcast is missed. Device virtualWrite uses queue=0
  *   so telemetry/status does not echo back through the command queue.
  */
-#define DASHLY_CLIENT_VERSION "2.5.2"
+#define DASHLY_CLIENT_VERSION "2.5.3"
 
 // Offline ring-buffer capacity (readings held across an outage). Oldest are
 // evicted first when full. Override before including this header, e.g.
@@ -309,8 +315,25 @@ public:
   void onWrite(PinUpdateCallback callback) { _callback = callback; }
   void setTransportMode(TransportMode mode) { _transportMode = mode; }
   void setQueuePollIntervalMs(unsigned long intervalMs) { _pollIntervalMs = intervalMs < 500 ? 500 : intervalMs; }
-  /** Safety-net poll interval for the dashboard command queue (default 10000 ms). Minimum 500 ms. */
-  void setCommandPollIntervalMs(unsigned long intervalMs) { _commandPollIntervalMs = intervalMs < 500 ? 500 : intervalMs; }
+  /** Floor for the command-queue poll: below this the board spends its life in HTTP. */
+  static constexpr unsigned long kCommandPollMinMs = 500;
+  /**
+   * Ceiling for the command-queue poll. The poll is what ACKS a queued command, so a
+   * long interval does not just delay the next check — it leaves rows pending on the
+   * server, and they land in a burst afterwards (relays switching "on their own", the
+   * dashboard disagreeing with the hardware). A sketch asking for 10 s therefore gets
+   * 3 s: still cheap, and the slowest possible ack stays inside a human's patience.
+   */
+  static constexpr unsigned long kCommandPollMaxMs = 3000;
+  /**
+   * Safety-net poll interval for the dashboard command queue (default 1500 ms),
+   * clamped to [500, 3000] ms — see kCommandPollMaxMs for why the ceiling exists.
+   */
+  void setCommandPollIntervalMs(unsigned long intervalMs) {
+    _commandPollIntervalMs = intervalMs < kCommandPollMinMs
+                                 ? kCommandPollMinMs
+                                 : (intervalMs > kCommandPollMaxMs ? kCommandPollMaxMs : intervalMs);
+  }
   /** Enable/disable HTTP command-queue polling (default on). Disable only if you rely solely on WS. */
   void setCommandPollEnabled(bool enabled) { _commandPollEnabled = enabled; }
   /**

@@ -1,5 +1,15 @@
 # DashlyClient changelog
 
+## 2.5.3 — 2026-12-12
+
+### Fixed
+- **A long queue poll can no longer be configured.** `setCommandPollIntervalMs()` now
+  clamps to `[500, 3000]` ms. The poll is also the ack, so the 10 s value some sketches
+  carried left commands pending on the server for up to 10 s and then delivered them in
+  a burst — relays switched "by themselves" and the dashboard disagreed with the
+  hardware. Asking for 10 s now yields 3 s, so the failure mode is unreachable instead
+  of merely documented.
+
 ## 2.5.2 — 2026-12-12
 
 ### Fixed

@@ -77,7 +77,7 @@ Always check [CHANGELOG.md](./CHANGELOG.md) before upgrading production firmware
 Firmware polls `GET /api/device/commands?pending=1` about every **1.2 s** so RGB/switch writes reach the device even when Supabase WebSocket broadcast is missed.
 
 - **Disable polling** (WS-only): `dashly.setCommandPollEnabled(false);`
-- **Poll interval**: `dashly.setCommandPollIntervalMs(1500);` (minimum 500 ms)
+- **Poll interval**: `dashly.setCommandPollIntervalMs(1500);` (default; clamped to 500-3000 ms)
 
 Device **telemetry** (`virtualWrite` for sensors/status) uses `queue=0` so readings are not echoed back through the command queue.
 
