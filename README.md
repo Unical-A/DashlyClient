@@ -12,6 +12,14 @@ product: the device library is Apache-2.0, the hosted cloud is proprietary.
 
 **Current version:** `2.4.1` (`DashlyClient::libraryVersion()` / `DASHLY_CLIENT_VERSION`)
 
+## The smallest working sketch
+
+`examples/Dashly_relay/Dashly_relay.ino` is the whole relay client: Wi-Fi, a
+token, one pin, and `dashly.run()` in the loop. Nothing else is required — the
+library sizes its own tasks, reports the pin's state back to the dashboard so
+the card shows what the hardware did, and never applies the same command twice.
+
+
 ## Install
 
 - **Arduino Library Manager** *(once published)*: Tools → Manage Libraries → search
