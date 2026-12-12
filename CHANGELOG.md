@@ -1,5 +1,20 @@
 # DashlyClient changelog
 
+## 2.5.5 — 2026-12-12
+
+### Fixed
+- **The dashboard never saw what the hardware did.** A relay sketch publishes
+  nothing on its own, so after a tap the card kept the value the browser had
+  optimistically written: it showed ON while the relay was off, the pending ring
+  waited for its timeout, and the next tap started from a lie. The board now
+  reports the pin's value right after the sketch takes a command — as telemetry
+  (`queue=0`), which the gateway stores as state and never turns back into a
+  command. `setStateEchoEnabled(false)` turns it off for a sketch that already
+  reports the same pin itself.
+- **A re-delivered queue row could actuate twice.** A row whose ack was still in
+  flight came back on the next poll and was executed again (relay flipped twice
+  per tap). Executed row ids are remembered and such a row is only acked.
+
 ## 2.5.4 — 2026-12-12
 
 ### Changed

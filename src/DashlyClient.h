@@ -10,6 +10,15 @@
  *   - MINOR: backward-compatible features (new setters, optional query params)
  *   - PATCH: bug fixes only
  *
+ * v2.5.5 (2026-12): the dashboard finally sees what the hardware did.
+ *   - ADDED: after a command reaches the sketch, the board reports the pin's new
+ *     value back (telemetry, `queue=0`, so the gateway never re-issues it). A relay
+ *     sketch publishes nothing itself, so the tile kept the value the browser had
+ *     optimistically written — "the dashboard shows nothing, the relay switches".
+ *     Now the card settles on hardware truth within a poll interval.
+ *   - FIXED: a command row re-delivered while its ack was in flight could execute
+ *     twice; executed row ids are remembered and only acked.
+ *
  * v2.5.4 (2026-12): nothing to tune, and the ESP8266 build works again.
  *   - FIXED: the idle-TLS release added in 2.4.4 was called from a function that
  *     also builds for the ESP8266, where it does not exist — so every ESP8266
@@ -164,7 +173,7 @@
  *   when Realtime WebSocket broadcast is missed. Device virtualWrite uses queue=0
  *   so telemetry/status does not echo back through the command queue.
  */
-#define DASHLY_CLIENT_VERSION "2.5.4"
+#define DASHLY_CLIENT_VERSION "2.5.5"
 
 // Offline ring-buffer capacity (readings held across an outage). Oldest are
 // evicted first when full, and the ring is allocated only once something is
@@ -352,6 +361,17 @@ public:
   }
   /** Enable/disable HTTP command-queue polling (default on). Disable only if you rely solely on WS. */
   void setCommandPollEnabled(bool enabled) { _commandPollEnabled = enabled; }
+  /**
+   * Report the pin's state back to the dashboard after a command (default ON).
+   *
+   * The dashboard otherwise keeps whatever it optimistically wrote, because a
+   * relay sketch never publishes anything itself: the tile stayed "ON" with a
+   * pending ring while the hardware was off, and the next tap started from a lie.
+   * The report is telemetry (`queue=0`), so the gateway stores it as state and
+   * never re-issues it as a command. Turn it off only if your sketch reports the
+   * same pin itself and you do not want both.
+   */
+  void setStateEchoEnabled(bool enabled) { _echoOnCommand = enabled; }
   /**
    * Enable/disable firmware updates (default ON). Off = no boot-time OTA check, and
    * a `$ota` command is acknowledged but ignored.
@@ -677,6 +697,24 @@ private:
   // is why a sketch no longer has to shrink the capacity by hand.
   OfflineReading* _offlineBuf = nullptr;
   uint8_t _offlineCapacity = 0;
+
+  // State echo: after the sketch is told a command, report the pin's state back so
+  // the dashboard shows what the hardware actually did. Without it a relay sketch
+  // looks dead in the UI (the card keeps the value it optimistically wrote) and the
+  // pending ring has to wait for its timeout. Sent as telemetry (`queue=0`), which
+  // the gateway never turns into a command, so it cannot feed back into a loop.
+  static constexpr uint8_t ECHO_QUEUE_SLOTS = 8;
+  struct EchoEntry {
+    char pin[16];
+    char value[48];
+  };
+  EchoEntry _echoQueue[ECHO_QUEUE_SLOTS];
+  uint8_t _echoHead = 0;
+  uint8_t _echoCount = 0;
+  bool _echoOnCommand = true;
+  unsigned long _echoRetryAt = 0;
+  uint32_t _recentCommandIds[16] = {0};
+  uint8_t _recentCommandIdNext = 0;
   uint8_t _offlineHead = 0;
   uint8_t _offlineCount = 0;
   bool _offlineBufferEnabled = true;
@@ -881,6 +919,7 @@ private:
       dashlyCopy(_lastExecValue, m.value, sizeof(_lastExecValue));
       _lastExecAt = nowMs;
       if (_callback) _callback(String(m.pin), String(m.value));
+      if (_echoOnCommand) queueStateEcho(m.pin, m.value);
     }
   }
 
@@ -938,6 +977,75 @@ private:
   }
 
   // Command found only in the HTTP queue (the WebSocket missed it): deliver it.
+  /** Remember the value the hardware just took, so the UI shows the truth. */
+  void queueStateEcho(const char* pin, const char* value) {
+    if (!_echoOnCommand || !pin || !*pin) return;
+    DASHLY_TAKE(_qLock);
+    // Latest value per pin wins: an older echo for the same pin is pointless.
+    for (uint8_t i = 0; i < _echoCount; i++) {
+      const uint8_t idx = (uint8_t)((_echoHead + i) % ECHO_QUEUE_SLOTS);
+      if (strcmp(_echoQueue[idx].pin, pin) == 0) {
+        dashlyCopy(_echoQueue[idx].value, value, sizeof(_echoQueue[idx].value));
+        DASHLY_GIVE(_qLock);
+        return;
+      }
+    }
+    if (_echoCount == ECHO_QUEUE_SLOTS) {
+      _echoHead = (uint8_t)((_echoHead + 1) % ECHO_QUEUE_SLOTS);
+      _echoCount--;
+    }
+    const uint8_t slot = (uint8_t)((_echoHead + _echoCount) % ECHO_QUEUE_SLOTS);
+    dashlyCopy(_echoQueue[slot].pin, pin, sizeof(_echoQueue[slot].pin));
+    dashlyCopy(_echoQueue[slot].value, value, sizeof(_echoQueue[slot].value));
+    _echoCount++;
+    DASHLY_GIVE(_qLock);
+  }
+
+  /** Send the oldest queued state report. Returns true when one was attempted. */
+  bool sendOldestStateEcho() {
+    EchoEntry entry;
+    DASHLY_TAKE(_qLock);
+    if (_echoCount == 0) {
+      DASHLY_GIVE(_qLock);
+      return false;
+    }
+    entry = _echoQueue[_echoHead];
+    DASHLY_GIVE(_qLock);
+
+    String body;
+    const String url = normalizeBase(_baseUrl) + "/api/update?pin=" + urlEncode(entry.pin) + "&value=" +
+                       urlEncode(entry.value) + "&queue=0";
+    const bool sent = doGet(url.c_str(), body) == 200;
+    if (sent) {
+      DASHLY_TAKE(_qLock);
+      if (_echoCount > 0) {
+        _echoHead = (uint8_t)((_echoHead + 1) % ECHO_QUEUE_SLOTS);
+        _echoCount--;
+      }
+      DASHLY_GIVE(_qLock);
+      DASHLY_LOGF(">>> state echo: %s=%s\n", entry.pin, entry.value);
+    } else {
+      // Do not hammer a failing gateway: the HTTP task ticks every 20 ms.
+      _echoRetryAt = millis() + 2000;
+    }
+    return true;
+  }
+
+  /** True when this queue row has already been executed (it may be re-delivered). */
+  bool commandIdSeen(uint32_t id) {
+    if (id == 0) return false;
+    for (uint8_t i = 0; i < 16; i++) {
+      if (_recentCommandIds[i] == id) return true;
+    }
+    return false;
+  }
+
+  void rememberCommandId(uint32_t id) {
+    if (id == 0) return;
+    _recentCommandIds[_recentCommandIdNext] = id;
+    _recentCommandIdNext = (uint8_t)((_recentCommandIdNext + 1) % 16);
+  }
+
   void pushPolledCommand(const String& pin, const String& value) {
     DASHLY_TAKE(_qLock);
     _in.push(pin.c_str(), value.c_str(), false);
@@ -1243,6 +1351,10 @@ private:
     // 4. Fallback pin polling (only when the Realtime transport is not in use)
     if (!_realtimeMode) runHttpFallback();
 
+    // 4a. State echo: the dashboard must see what the hardware did. Ahead of the
+    //     queue poll so a command is confirmed before the next poll goes out.
+    if (_echoCount > 0 && now >= _echoRetryAt && sendOldestStateEcho()) return;
+
 #if defined(ESP32)
     // 4b. Idle TLS release (see releaseIdleHttpSession). ESP32 only: the ESP8266
     // transport opens one connection per request and has nothing to release.
@@ -1370,9 +1482,16 @@ private:
         if (pin == OTA_COMMAND_PIN) {
           // Reserved: a firmware-update nudge, never a sketch pin write.
           if (_otaEnabled) _otaRequested = true;
+        } else if (commandIdSeen(id)) {
+          // Same ROW again (the ack was still in flight when the next poll ran).
+          // Ack it, but never actuate it twice — the relay would flip twice.
+          DASHLY_LOGF(">>> row %lu already executed, skipping\n", (unsigned long)id);
         } else {
           bool alreadyDelivered = consumeSeen(pin, value, millis());
-          if (!alreadyDelivered) pushPolledCommand(pin, value);
+          if (!alreadyDelivered) {
+            rememberCommandId(id);
+            pushPolledCommand(pin, value);
+          }
         }
       }
       ackDeviceCommand(id);
