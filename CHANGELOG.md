@@ -1,5 +1,15 @@
 # DashlyClient changelog
 
+## 2.5.6 — 2026-12-12
+
+### Fixed
+- **A never-claimed board never announced itself.** `pairStep()` (the 3-second
+  `GET /api/device/pair` heartbeat) only ran after a successful `/api/bootstrap`,
+  and bootstrap answers `ERR_MISSING_TOKEN` for a board that has no token yet. The
+  board stayed in "pairing mode" and never touched the server, so claiming its QR
+  always answered *"the device is not in setup mode"*. Pairing now runs before the
+  bootstrap gate; the rest of the flow is unchanged.
+
 ## 2.5.5 — 2026-12-12
 
 ### Fixed

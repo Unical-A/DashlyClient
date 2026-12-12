@@ -10,6 +10,12 @@
  *   - MINOR: backward-compatible features (new setters, optional query params)
  *   - PATCH: bug fixes only
  *
+ * v2.5.6 (2026-12): QR pairing actually talks to the server.
+ *   - FIXED: pairStep() ran only after a successful /api/bootstrap, but bootstrap
+ *     requires a token a pairing board does not have yet (ERR_MISSING_TOKEN). The
+ *     board therefore never called /api/device/pair, and the dashboard's claim
+ *     answered "the device is not in setup mode" forever. Pairing now runs first.
+ *
  * v2.5.5 (2026-12): the dashboard finally sees what the hardware did.
  *   - ADDED: after a command reaches the sketch, the board reports the pin's new
  *     value back (telemetry, `queue=0`, so the gateway never re-issues it). A relay
@@ -173,7 +179,7 @@
  *   when Realtime WebSocket broadcast is missed. Device virtualWrite uses queue=0
  *   so telemetry/status does not echo back through the command queue.
  */
-#define DASHLY_CLIENT_VERSION "2.5.5"
+#define DASHLY_CLIENT_VERSION "2.5.6"
 
 // Offline ring-buffer capacity (readings held across an outage). Oldest are
 // evicted first when full, and the ring is allocated only once something is
@@ -1282,6 +1288,17 @@ private:
     }
     unsigned long now = millis();
 
+    // 0. Pairing comes FIRST, before bootstrap.
+    //    A board with no token cannot bootstrap — /api/bootstrap answers
+    //    ERR_MISSING_TOKEN — and the old order returned early on every tick, so
+    //    pairStep() was unreachable: the board sat in "pairing mode" forever, never
+    //    called /api/device/pair, and the dashboard's claim answered "the device is
+    //    not in setup mode". The pairing call needs nothing but the base URL.
+    if (_pairingMode && !hasToken()) {
+      pairStep(now);
+      return;
+    }
+
     if (!_bootstrapped) {
       if (_lastBootstrapTry != 0 && (now - _lastBootstrapTry) < 3000) return;
       _lastBootstrapTry = now;
@@ -1310,12 +1327,6 @@ private:
         }
         return;
       }
-    }
-
-    // 1b. Pairing: a board with no token waits to be claimed instead of talking.
-    if (_pairingMode) {
-      pairStep(now);
-      return;
     }
 
     // 2. Presence (carries the firmware/client version report, TASK-044)
