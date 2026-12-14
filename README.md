@@ -111,12 +111,32 @@ Limits worth knowing: the buffer is RAM-only (does not survive reboot or deep
 sleep), the oldest reading is evicted when it fills, and readings older than
 30 days are dropped.
 
-## Transport modes
+## Transport
+
+Nothing to pick: realtime is used when the socket joins, and the command queue is
+polled as the safety net either way (1.5 s, never slower than 3 s). The two
+`setTransportMode` / `setQueueFallbackPin` calls from older sketches are no-ops
+now and can be deleted.
 
 ```cpp
-dashly.setTransportMode(DashlyClient::AUTO_TRANSPORT);      // WS + command poll (ESP32 default)
-dashly.setTransportMode(DashlyClient::PIN_POLL_TRANSPORT);    // HTTP pin poll (ESP8266 example)
-dashly.setQueueFallbackPin("v1");                           // Pin for HTTP poll fallback
+// Optional, rarely needed:
+dashly.setStateEchoEnabled(false);   // if your sketch reports the same pin itself
+```
+
+A board is ready with three lines — see `examples/Dashly_relay`:
+
+```cpp
+#include <WiFi.h>
+#include "DashlyClient.h"
+
+DashlyClient dashly("YOUR_DEVICE_AUTH_TOKEN");
+
+void setup() {
+  WiFi.begin("SSID", "PASSWORD");
+  dashly.onWrite([](String pin, String value) { /* switch the relay */ });
+}
+
+void loop() { dashly.run(); }
 ```
 
 ## RGB / WS2812B colors

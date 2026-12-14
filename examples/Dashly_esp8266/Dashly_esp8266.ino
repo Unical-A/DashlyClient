@@ -124,19 +124,14 @@ void setup() {
 
   WiFi.mode(WIFI_STA);
   WiFi.begin(ssid, password);
-  while (WiFi.status() != WL_CONNECTED) {
+  const unsigned long wifiStart = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - wifiStart < 15000) {
     ESP.wdtFeed();
-    delay(500);
+    delay(250);
     Serial.print(".");
   }
-  Serial.println("\nWiFi Connected!");
+  Serial.println(WiFi.status() == WL_CONNECTED ? "\nWiFi Connected!" : "\nWiFi not connected yet (retrying)");
 
-  dashly.setConnectionMode(DashlyClient::WIFI_MODE);
-  // ESP8266: use lightweight pin polling transport for maximum stability.
-  dashly.setTransportMode(DashlyClient::PIN_POLL_TRANSPORT);
-  // Poll command pin at least every 500 ms (DashlyClient minimum). Slower = noticeable button lag.
-  dashly.setQueuePollIntervalMs(500);
-  dashly.setQueueFallbackPin(commandPin);
   dashly.onWrite(onDashlyUpdate);
 
   // Single-token mode: pulls realtime config from the backend automatically.

@@ -131,16 +131,17 @@ void setup() {
 
   WiFi.mode(WIFI_STA);
   WiFi.begin(ssid, password);
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
+  // Wait a little for the router, but never forever: a wrong password must still
+  // leave the board reachable (the library reconnects in the background).
+  const unsigned long wifiStart = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - wifiStart < 15000) {
+    delay(250);
     Serial.print(".");
   }
-  Serial.println("\nWiFi Connected!");
+  Serial.println(WiFi.status() == WL_CONNECTED ? "\nWiFi Connected!" : "\nWiFi not connected yet (retrying)");
   Serial.print("DashlyClient ");
   Serial.println(DashlyClient::libraryVersion());
 
-  dashly.setConnectionMode(DashlyClient::WIFI_MODE);
-  dashly.setTransportMode(DashlyClient::AUTO_TRANSPORT);
   dashly.onWrite(onDashlyUpdate);
 
   // Single-token mode: pulls realtime config from the backend automatically.
